@@ -1,13 +1,12 @@
+cat > install.sh <<'OUTER_EOF'
 #!/usr/bin/env bash
 # ============================================================
-#   ALOOZ HOSTING VPS BOT V5.3 - One-Click Installer + Runner
-#   Dedicated KVM VPS • SSHX Restored • Server Whitelist
+#   ALOOZ HOSTING VPS BOT V5.3 — Auto Installer + Auto Runner
 #   Made by SKPHDGAMER
-#   Install:  curl -fsSL https://raw.githubusercontent.com/SKPHDGAMER/alooz-bot/main/install.sh | bash
 # ============================================================
 set -e
 
-# ---------- 0. Safe directory setup (FIXED: no nested alooz-bot/alooz-bot) ----------
+# ---------- 0. Safe directory ----------
 if [ ! -f "alooz_bot.py" ] && [ ! -d ".git" ]; then
     mkdir -p alooz-bot
     cd alooz-bot
@@ -15,8 +14,6 @@ if [ ! -f "alooz_bot.py" ] && [ ! -d ".git" ]; then
         git clone "$ALOOZ_REPO" . 2>/dev/null || true
     fi
 fi
-# If we are already inside a bot dir (alooz_bot.py exists), stay here.
-# Otherwise ensure we are in alooz-bot.
 if [ ! -f "alooz_bot.py" ] && [ -d "alooz-bot" ]; then
     cd alooz-bot
 fi
@@ -24,8 +21,7 @@ BOT_DIR="$(pwd)"
 
 clear
 echo "================================================================"
-echo "   ALOOZ HOSTING VPS BOT V5.3 - INSTALLER"
-echo "   Dedicated KVM VPS • SSHX • Server Whitelist"
+echo "   ALOOZ HOSTING VPS BOT V5.3 — AUTO INSTALLER"
 echo "   Made by SKPHDGAMER"
 echo "================================================================"
 echo ""
@@ -37,7 +33,7 @@ if ! command -v python3 &>/dev/null; then
     sudo apt-get install -y python3 python3-pip python3-venv sshpass
 else
     if ! dpkg -s python3-venv &>/dev/null || ! dpkg -s sshpass &>/dev/null || ! dpkg -s python3-pip &>/dev/null; then
-        echo "[*] Installing python3-venv, python3-pip & sshpass..."
+        echo "[*] Installing python3-pip, python3-venv & sshpass..."
         sudo apt-get update -qq
         sudo apt-get install -y python3-pip python3-venv sshpass
     fi
@@ -46,7 +42,7 @@ fi
 # ---------- 2. KVM / QEMU ----------
 echo "[*] Checking KVM/QEMU..."
 if ! command -v qemu-system-x86_64 &>/dev/null || ! command -v virt-install &>/dev/null; then
-    echo "[*] Installing KVM/QEMU + libvirt (dedicated VPS backend)..."
+    echo "[*] Installing KVM/QEMU + libvirt..."
     sudo apt-get update -qq
     sudo apt-get install -y qemu-kvm libvirt-daemon-system libvirt-clients \
         bridge-utils virtinst virt-manager cloud-image-utils genisoimage \
@@ -62,14 +58,11 @@ else
     echo "[!] KVM not available — Docker hardened fallback will be used."
 fi
 
-# ---------- 3. Docker (fallback + tooling) ----------
+# ---------- 3. Docker ----------
 if ! command -v docker &>/dev/null; then
     echo "[*] Installing Docker (fallback backend)..."
-    curl -fsSL https://get.docker.com | sudo sh || {
-        echo "[!] Docker install failed; continuing without Docker."
-    }
+    curl -fsSL https://get.docker.com | sudo sh || echo "[!] Docker install failed; continuing."
     sudo usermod -aG docker "${USER:-$(whoami)}" || true
-    echo "[!] Docker installed. You may need to log out/in."
 fi
 if ! sudo docker info &>/dev/null && ! docker info &>/dev/null; then
     echo "[!] Starting Docker daemon..."
@@ -84,16 +77,71 @@ python-dotenv>=1.0.0
 REQEOF
 fi
 
-# ---------- 5. Python packages ----------
+# ---------- 5. venv + packages ----------
 echo "[*] Creating virtual environment..."
-python3 -m venv venv
+if [ ! -d venv ]; then python3 -m venv venv; fi
 # shellcheck disable=SC1091
 source venv/bin/activate
 echo "[*] Installing Python packages..."
 python3 -m pip install --upgrade pip -q
 python3 -m pip install -r requirements.txt -q
 
-# ---------- 6. Bot code ----------
+# ---------- 6. FIRST-RUN SETUP (Token / Owner / IP / Prefix) ----------
+if [ ! -f .env ]; then
+    echo ""
+    echo "================================================================"
+    echo "   FIRST TIME SETUP — এন্ট্রি দাও"
+    echo "================================================================"
+
+    # Token
+    while true; do
+        read -r -p "Discord Bot Token: " INPUT_TOKEN
+        INPUT_TOKEN="$(echo "$INPUT_TOKEN" | tr -d '[:space:]')"
+        if [ ${#INPUT_TOKEN} -ge 20 ]; then break; fi
+        echo "[!] Token too short (২০+ ক্যারেক্টার লাগবে)। আবার দাও।"
+    done
+
+    # Owner ID (শুধু সংখ্যা)
+    while true; do
+        read -r -p "Your Discord Owner ID (শুধু সংখ্যা): " INPUT_OWNER
+        INPUT_OWNER="$(echo "$INPUT_OWNER" | tr -d '[:space:]')"
+        if [[ "$INPUT_OWNER" =~ ^[0-9]+$ ]] && [ "$INPUT_OWNER" -gt 0 ]; then break; fi
+        echo "[!] শুধু সংখ্যা দাও (যেমন: 123456789012345678)। আবার চেষ্টা করো।"
+    done
+
+    # Server IP (খালি = YOUR_SERVER_IP)
+    read -r -p "Server Public IP (খালি = auto detect): " INPUT_IP
+    INPUT_IP="$(echo "$INPUT_IP" | tr -d '[:space:]')"
+    if [ -z "$INPUT_IP" ]; then
+        INPUT_IP="$(curl -s --max-time 5 ifconfig.me 2>/dev/null || curl -s --max-time 5 icanhazip.com 2>/dev/null || echo 'YOUR_SERVER_IP')"
+    fi
+
+    # Prefix (default !)
+    read -r -p "Bot Prefix [default: !]: " INPUT_PREFIX
+    INPUT_PREFIX="${INPUT_PREFIX:-!}"
+
+    # Allowed Guilds (ঐচ্ছিক)
+    read -r -p "Allowed Guild IDs (কমা দিয়ে, খালি = সব): " INPUT_GUILDS
+
+    cat > .env <<EOF
+DISCORD_TOKEN=${INPUT_TOKEN}
+OWNER_ID=${INPUT_OWNER}
+BOT_PREFIX=${INPUT_PREFIX}
+PORT_START=20000
+PORT_END=20999
+SERVER_IP=${INPUT_IP}
+MAX_VPS_PER_USER=3
+VPS_BACKEND=auto
+VM_IP_START=10.20.0.10
+ALLOWED_GUILD_IDS=${INPUT_GUILDS}
+STRICT_GUILD=1
+EOF
+    echo "[✓] .env তৈরি হয়েছে।"
+else
+    echo "[✓] .env আগে থেকেই আছে — স্কিপ করলাম।"
+fi
+
+# ---------- 7. Bot code (alooz_bot.py) ----------
 if [ ! -f alooz_bot.py ]; then
     echo "[*] Creating alooz_bot.py..."
     cat > alooz_bot.py <<'BOTEOF'
@@ -105,6 +153,7 @@ ALOOZ HOSTING VPS Deploy Bot V5.3
 - Server whitelist (auto-leave non-allowed guilds)
 - 90+ commands
 - Interactive terminal menu
+- Auto-start with animation
 """
 import os, sys, re, time, json, sqlite3, secrets, string, asyncio, logging, shutil
 import platform, subprocess, socket, random, threading, uuid, ipaddress
@@ -197,6 +246,9 @@ def save_env(values):
 
 def ask_credentials():
     global TOKEN, OWNER_ID, ALLOWED_GUILDS
+    if TOKEN and OWNER_ID > 0:
+        print(C.GREEN + f"✅ Credentials loaded from .env (Owner: {OWNER_ID})" + C.RESET)
+        return
     print(C.YELLOW + "\n┌─────────────────────────────────────────────┐")
     print("│   ALOOZ HOSTING — FIRST TIME SETUP          │")
     print("└─────────────────────────────────────────────┘" + C.RESET)
@@ -208,7 +260,6 @@ def ask_credentials():
             tok = input(C.GREEN + "      Token: " + C.RESET).strip()
             if len(tok) < 20: print(C.RED + "      ❌ Too short." + C.RESET); continue
             TOKEN = tok; break
-    else: print(C.GREEN + "\n✅ Token already set." + C.RESET)
     if need_o:
         print(C.CYAN + "\n[2/3] Enter Owner Discord ID (numeric):" + C.RESET)
         while True:
@@ -217,13 +268,10 @@ def ask_credentials():
                 if oid <= 0: raise ValueError
                 OWNER_ID = oid; break
             except ValueError: print(C.RED + "      ❌ Invalid." + C.RESET)
-    else: print(C.GREEN + "\n✅ Owner ID already set." + C.RESET)
     if not ALLOWED_GUILDS:
-        print(C.CYAN + "\n[3/3] Allowed Discord Server (Guild) IDs — comma separated (blank = allow all):" + C.RESET)
+        print(C.CYAN + "\n[3/3] Allowed Guild IDs (blank = all):" + C.RESET)
         raw = input(C.GREEN + "      Guild IDs: " + C.RESET).strip()
         ALLOWED_GUILDS = _parse_guild_ids(raw)
-    else:
-        print(C.GREEN + f"\n✅ Allowed guilds: {sorted(ALLOWED_GUILDS)}" + C.RESET)
     save_env({
         'DISCORD_TOKEN':TOKEN,'OWNER_ID':str(OWNER_ID),'BOT_PREFIX':PREFIX,
         'PORT_START':str(PORT_START),'PORT_END':str(PORT_END),
@@ -277,7 +325,6 @@ def q(sql, args=(), one=False):
     return (rows[0] if rows else None) if one else rows
 
 def insert_and_get_id(sql, args=()):
-    """FIXED: safely return last inserted row id."""
     cur = conn.execute(sql, args)
     conn.commit()
     return cur.lastrowid
@@ -366,9 +413,7 @@ def vps_status(r) -> str:
 
 # ==================== SSHX ====================
 def get_sshx_link(port, pw, host='127.0.0.1'):
-    """Install sshx.io inside the VPS and return the shareable web terminal URL."""
     try:
-        # FIXED: use -o ConnectTimeout and BatchMode fallback; sshpass required.
         if not shutil.which('sshpass'):
             log.error('sshpass not installed — cannot generate SSHX link.')
             return None
@@ -409,8 +454,7 @@ def docker_create(name, image, ram, cpu, disk, port, pw):
         '--cap-drop','ALL',
         '--cap-add','CHOWN','--cap-add','SETUID','--cap-add','SETGID',
         '--cap-add','DAC_OVERRIDE','--cap-add','NET_BIND_SERVICE',
-        '--cap-add','SYS_CHROOT',   # FIXED: sshd privsep needs SYS_CHROOT
-        # FIXED: removed invalid --read-only=false
+        '--cap-add','SYS_CHROOT',
         '-p',f'{port}:22',
         '-e',f'ROOT_PASSWORD={pw}',
         '--label','alooz.vps=1',
@@ -475,12 +519,11 @@ runcmd:
         '--os-variant',os_variant,
         '--network',f'network=default,model=virtio,mac={mac}',
         '--graphics','none','--console','pty,target_type=serial',
-        '--noautoconsole','--import','--wait','0'   # FIXED: -1 hangs; 0 = don't wait
+        '--noautoconsole','--import','--wait','0'
     ]
     try:
         run_sudo(*cmd, timeout=900)
     except Exception:
-        # FIXED: fallback if os-variant unsupported
         cmd[cmd.index('--os-variant')+1] = 'detect=on,name=ubuntu22.04'
         run_sudo(*cmd, timeout=900)
     return {'mac': mac, 'ip': ip, 'disk_path': str(disk_path)}
@@ -1050,7 +1093,6 @@ async def exec_cmd(ctx, vps_id: int, *, command: str):
         await send(ctx, f'```\n{(out or "(no output)")[-1800:]}\n```')
     except Exception as ex: await send(ctx, f'❌ `{str(ex)[:500]}`')
 
-# FIXED: internal rebuild so changeos/reinstall don't double-confirm
 async def _do_rebuild(ctx, vps_id: int):
     r = get_vps(vps_id)
     if not r: return await send(ctx, 'Not found.')
@@ -1292,7 +1334,6 @@ async def migrate_node(ctx, vps_id: int):
 @bot.hybrid_command(name='reinstall')
 @require_admin()
 async def reinstall(ctx, vps_id: int):
-    # FIXED: single confirmation, no double prompt
     await rebuild(ctx, vps_id)
 
 @bot.hybrid_command(name='changeos')
@@ -1308,7 +1349,6 @@ async def changeos(ctx, vps_id: int, image: str):
     except asyncio.TimeoutError: return await send(ctx, 'Cancelled.')
     try:
         q('UPDATE vps SET image=? WHERE id=?', (image, vps_id))
-        # FIXED: call internal rebuild, not the command (no double confirm)
         await _do_rebuild(ctx, vps_id)
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
@@ -1357,7 +1397,6 @@ async def snapshot(ctx, vps_id: int, name: str = ''):
 @bot.hybrid_command(name='restore-snap')
 @require_admin()
 async def restore_snap(ctx, vps_id: int, snap_id: int = 0):
-    """FIXED: actually restores when snap_id provided; lists otherwise."""
     r = get_vps(vps_id)
     if not r: return await send(ctx, 'Not found.')
     if snap_id:
@@ -1365,7 +1404,6 @@ async def restore_snap(ctx, vps_id: int, snap_id: int = 0):
         if not s: return await send(ctx, 'Snapshot not found.')
         try:
             if r['backend']=='docker':
-                # docker commit snapshot → create new container from it
                 await asyncio.to_thread(run,'docker','rm','-f',r['container'],timeout=60, check=False)
                 await asyncio.to_thread(run,'docker','run','-d','--name',r['container'],'--hostname',r['container'],
                     '--restart','unless-stopped',
@@ -1739,10 +1777,13 @@ def main():
     ask_credentials()
     if not TOKEN or OWNER_ID <= 0:
         print(C.RED + "❌ Missing credentials. Use menu option 1." + C.RESET); return
+    print(C.GREEN + "🚀 Starting bot in background..." + C.RESET)
     threading.Thread(target=_run_bot_thread, daemon=True).start()
-    time.sleep(3)
+    time.sleep(5)
     if _bot_error:
         print(C.RED + f"❌ Bot failed to start: {_bot_error}" + C.RESET)
+    else:
+        print(C.GREEN + "✅ Bot thread started. Waiting for Discord login..." + C.RESET)
     while True:
         show_menu()
         ch = input(C.GREEN + "\nChoose [1-8]: " + C.RESET).strip()
@@ -1770,50 +1811,13 @@ else
     echo "[✓] alooz_bot.py exists."
 fi
 
-# ---------- 7. .env ----------
-if [ ! -f .env ]; then
-    echo ""
-    echo "================================================================"
-    echo "   FIRST TIME SETUP"
-    echo "================================================================"
-    # FIXED: validate token & owner ID
-    while true; do
-        read -r -p "Discord Bot Token: " INPUT_TOKEN
-        if [ ${#INPUT_TOKEN} -ge 20 ]; then break; fi
-        echo "[!] Token too short. Try again."
-    done
-    while true; do
-        read -r -p "Your Discord Owner ID (numeric): " INPUT_OWNER
-        if [[ "$INPUT_OWNER" =~ ^[0-9]+$ ]] && [ "$INPUT_OWNER" -gt 0 ]; then break; fi
-        echo "[!] Must be a positive number. Try again."
-    done
-    read -r -p "Allowed Guild IDs (comma separated, blank=all): " INPUT_GUILDS
-    read -r -p "Server public IP (blank=unknown): " INPUT_IP
-    read -r -p "Bot prefix [default: !]: " INPUT_PREFIX
-    INPUT_PREFIX=${INPUT_PREFIX:-!}
-    cat > .env <<EOF
-DISCORD_TOKEN=${INPUT_TOKEN}
-OWNER_ID=${INPUT_OWNER}
-BOT_PREFIX=${INPUT_PREFIX}
-PORT_START=20000
-PORT_END=20999
-SERVER_IP=${INPUT_IP:-YOUR_SERVER_IP}
-MAX_VPS_PER_USER=3
-VPS_BACKEND=auto
-VM_IP_START=10.20.0.10
-ALLOWED_GUILD_IDS=${INPUT_GUILDS}
-STRICT_GUILD=1
-EOF
-    echo "[✓] .env created."
-else
-    echo "[✓] .env exists."
-fi
-
 # ---------- 8. Run ----------
 echo ""
 echo "================================================================"
-echo "   STARTING BOT"
+echo "   STARTING BOT (animation + auto-login)"
 echo "================================================================"
 # shellcheck disable=SC1091
 source venv/bin/activate
 python3 alooz_bot.py
+OUTER_EOF
+chmod +x install.sh
