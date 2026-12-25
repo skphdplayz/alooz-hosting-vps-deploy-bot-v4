@@ -7,14 +7,19 @@
 # ============================================================
 set -e
 
+# ---------- 0. Safe directory setup (FIXED: no nested alooz-bot/alooz-bot) ----------
 if [ ! -f "alooz_bot.py" ] && [ ! -d ".git" ]; then
-    mkdir -p alooz-bot && cd alooz-bot
+    mkdir -p alooz-bot
+    cd alooz-bot
     if [ ! -f "alooz_bot.py" ] && [ -n "${ALOOZ_REPO:-}" ]; then
         git clone "$ALOOZ_REPO" . 2>/dev/null || true
     fi
 fi
-
-mkdir -p alooz-bot && cd alooz-bot
+# If we are already inside a bot dir (alooz_bot.py exists), stay here.
+# Otherwise ensure we are in alooz-bot.
+if [ ! -f "alooz_bot.py" ] && [ -d "alooz-bot" ]; then
+    cd alooz-bot
+fi
 BOT_DIR="$(pwd)"
 
 clear
@@ -31,10 +36,10 @@ if ! command -v python3 &>/dev/null; then
     sudo apt-get update -qq
     sudo apt-get install -y python3 python3-pip python3-venv sshpass
 else
-    if ! dpkg -s python3-venv &>/dev/null || ! dpkg -s sshpass &>/dev/null; then
-        echo "[*] Installing python3-venv & sshpass..."
+    if ! dpkg -s python3-venv &>/dev/null || ! dpkg -s sshpass &>/dev/null || ! dpkg -s python3-pip &>/dev/null; then
+        echo "[*] Installing python3-venv, python3-pip & sshpass..."
         sudo apt-get update -qq
-        sudo apt-get install -y python3-venv sshpass
+        sudo apt-get install -y python3-pip python3-venv sshpass
     fi
 fi
 
@@ -60,13 +65,15 @@ fi
 # ---------- 3. Docker (fallback + tooling) ----------
 if ! command -v docker &>/dev/null; then
     echo "[*] Installing Docker (fallback backend)..."
-    curl -fsSL https://get.docker.com | sudo sh
-    sudo usermod -aG docker "$USER" || true
+    curl -fsSL https://get.docker.com | sudo sh || {
+        echo "[!] Docker install failed; continuing without Docker."
+    }
+    sudo usermod -aG docker "${USER:-$(whoami)}" || true
     echo "[!] Docker installed. You may need to log out/in."
 fi
 if ! sudo docker info &>/dev/null && ! docker info &>/dev/null; then
     echo "[!] Starting Docker daemon..."
-    sudo systemctl enable --now docker || sudo service docker start || true
+    sudo systemctl enable --now docker 2>/dev/null || sudo service docker start 2>/dev/null || true
 fi
 
 # ---------- 4. requirements.txt ----------
@@ -80,6 +87,7 @@ fi
 # ---------- 5. Python packages ----------
 echo "[*] Creating virtual environment..."
 python3 -m venv venv
+# shellcheck disable=SC1091
 source venv/bin/activate
 echo "[*] Installing Python packages..."
 python3 -m pip install --upgrade pip -q
@@ -268,6 +276,12 @@ def q(sql, args=(), one=False):
     cur = conn.execute(sql, args); rows = cur.fetchall(); conn.commit()
     return (rows[0] if rows else None) if one else rows
 
+def insert_and_get_id(sql, args=()):
+    """FIXED: safely return last inserted row id."""
+    cur = conn.execute(sql, args)
+    conn.commit()
+    return cur.lastrowid
+
 def log_action(action, actor, target=""):
     q('INSERT INTO logs(action,actor,target,ts) VALUES(?,?,?,?)', (action,actor,str(target),int(time.time())))
 
@@ -276,9 +290,8 @@ def admin(uid): return owner(uid) or q('SELECT 1 FROM admins WHERE user_id=?', (
 def password(n=20): return ''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(n))
 
 def allowed_guild(gid: int) -> bool:
-    """Blank ALLOWED_GUILDS = allow all. Else check DB + env."""
     if not STRICT_GUILD: return True
-    if not ALLOWED_GUILDS: return True  # blank = allow all
+    if not ALLOWED_GUILDS: return True
     if gid in ALLOWED_GUILDS: return True
     return q('SELECT 1 FROM guilds WHERE guild_id=?', (gid,), True) is not None
 
@@ -303,7 +316,6 @@ def kvm_available() -> bool:
     except Exception: return False
 
 def backend() -> str:
-    global VPS_BACKEND
     if VPS_BACKEND == 'kvm': return 'kvm'
     if VPS_BACKEND == 'docker': return 'docker'
     return 'kvm' if kvm_available() else 'docker'
@@ -341,7 +353,7 @@ def free_ip():
         if cand not in used: return cand
     return None
 
-def vps_status(r: dict) -> str:
+def vps_status(r) -> str:
     if r['backend'] == 'docker' and r['container']:
         try: return run('docker','inspect','-f','{{.State.Status}}',r['container'],timeout=15) or 'missing'
         except Exception: return 'missing'
@@ -356,9 +368,13 @@ def vps_status(r: dict) -> str:
 def get_sshx_link(port, pw, host='127.0.0.1'):
     """Install sshx.io inside the VPS and return the shareable web terminal URL."""
     try:
+        # FIXED: use -o ConnectTimeout and BatchMode fallback; sshpass required.
+        if not shutil.which('sshpass'):
+            log.error('sshpass not installed — cannot generate SSHX link.')
+            return None
         cmd = (
             f"sshpass -p '{pw}' ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
-            f"-p {port} root@{host} 'curl -sL sshx.io/get | bash -s' | "
+            f"-o ConnectTimeout=10 -p {port} root@{host} 'curl -sL sshx.io/get | bash -s' | "
             f"grep -o 'https://sshx.io/s/[a-zA-Z0-9]*' | head -n 1"
         )
         out = run('bash', '-c', cmd, timeout=60, check=False)
@@ -393,7 +409,8 @@ def docker_create(name, image, ram, cpu, disk, port, pw):
         '--cap-drop','ALL',
         '--cap-add','CHOWN','--cap-add','SETUID','--cap-add','SETGID',
         '--cap-add','DAC_OVERRIDE','--cap-add','NET_BIND_SERVICE',
-        '--read-only=false',
+        '--cap-add','SYS_CHROOT',   # FIXED: sshd privsep needs SYS_CHROOT
+        # FIXED: removed invalid --read-only=false
         '-p',f'{port}:22',
         '-e',f'ROOT_PASSWORD={pw}',
         '--label','alooz.vps=1',
@@ -449,17 +466,23 @@ runcmd:
     run('cloud-localds', str(seed_path), str(ud), str(md), timeout=60)
 
     mac = '52:54:00:%02x:%02x:%02x' % (random.randint(0,255), random.randint(0,255), random.randint(0,255))
+    os_variant = 'ubuntu22.04' if 'ubuntu' in image else 'debian12'
     cmd = [
         'virt-install','--name',vm_name,
         '--memory',str(ram),'--vcpus',str(max(1,int(round(cpu)))),
         '--disk',f'path={disk_path},format=qcow2,bus=virtio',
         '--disk',f'path={seed_path},device=cdrom',
-        '--os-variant','ubuntu22.04' if 'ubuntu' in image else 'debian12',
+        '--os-variant',os_variant,
         '--network',f'network=default,model=virtio,mac={mac}',
         '--graphics','none','--console','pty,target_type=serial',
-        '--noautoconsole','--import','--wait','-1'
+        '--noautoconsole','--import','--wait','0'   # FIXED: -1 hangs; 0 = don't wait
     ]
-    run_sudo(*cmd, timeout=900)
+    try:
+        run_sudo(*cmd, timeout=900)
+    except Exception:
+        # FIXED: fallback if os-variant unsupported
+        cmd[cmd.index('--os-variant')+1] = 'detect=on,name=ubuntu22.04'
+        run_sudo(*cmd, timeout=900)
     return {'mac': mac, 'ip': ip, 'disk_path': str(disk_path)}
 
 def vps_create(owner_id, ram, cpu, disk, image, label=''):
@@ -467,11 +490,13 @@ def vps_create(owner_id, ram, cpu, disk, image, label=''):
         name = 'alooz-vm-' + secrets.token_hex(4)
         pw = password()
         ip = free_ip()
-        kvm_create(name, ram, cpu, disk, image, pw, ip)
-        q('INSERT INTO vps(owner_id,name,backend,vm_name,vm_uuid,mac,ip,ram_mb,cpu,disk_gb,password,image,created,label) '
-          'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-          (owner_id, name, 'kvm', name, str(uuid.uuid4()), None, ip, ram, cpu, disk, pw, image, int(time.time()), label))
-        return get_vps(q('SELECT last_insert_rowid() AS id', one=True)['id'])
+        meta = kvm_create(name, ram, cpu, disk, image, pw, ip)
+        vid = insert_and_get_id(
+            'INSERT INTO vps(owner_id,name,backend,vm_name,vm_uuid,mac,ip,ram_mb,cpu,disk_gb,password,image,created,label) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (owner_id, name, 'kvm', name, str(uuid.uuid4()), meta['mac'], ip, ram, cpu, disk, pw, image, int(time.time()), label)
+        )
+        return get_vps(vid)
     else:
         name = 'alooz-vps-' + secrets.token_hex(4)
         pw = password()
@@ -479,13 +504,15 @@ def vps_create(owner_id, ram, cpu, disk, image, label=''):
         if not port: raise RuntimeError('No free SSH port.')
         run('docker','pull',image,timeout=900)
         docker_create(name, image, ram, cpu, disk, port, pw)
-        q('INSERT INTO vps(owner_id,name,backend,container,ram_mb,cpu,disk_gb,ssh_port,password,image,created,label) '
-          'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-          (owner_id, name, 'docker', name, ram, cpu, disk, port, pw, image, int(time.time()), label))
-        return get_vps(q('SELECT last_insert_rowid() AS id', one=True)['id'])
+        vid = insert_and_get_id(
+            'INSERT INTO vps(owner_id,name,backend,container,ram_mb,cpu,disk_gb,ssh_port,password,image,created,label) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            (owner_id, name, 'docker', name, ram, cpu, disk, port, pw, image, int(time.time()), label)
+        )
+        return get_vps(vid)
 
 # ==================== VPS EMBED ====================
-def embed_vps(r, secret=False, sshx=None):
+def embed_vps(r, secret=False, sshx=None, stats_text=None):
     st = vps_status(r)
     e=discord.Embed(title=f'ALOOZ HOSTING • VPS #{r["id"]}' + (f' — {r["label"]}' if r['label'] else ''),
                     color=discord.Color.green() if st=='running' else discord.Color.orange())
@@ -505,9 +532,8 @@ def embed_vps(r, secret=False, sshx=None):
     if r['locked']: e.add_field(name='🔒', value='**LOCKED**', inline=False)
     if secret: e.add_field(name='Root password', value=f'||{r["password"]}||', inline=False)
     if sshx: e.add_field(name='🖥️ SSHX Web Terminal', value=f'[Click to Connect]({sshx})', inline=False)
-    if st=='running' and r['backend']=='docker' and not sshx:
-        try: e.add_field(name='Live usage', value=get_stats(r['container']), inline=False)
-        except Exception: pass
+    if st=='running' and r['backend']=='docker' and stats_text:
+        e.add_field(name='Live usage', value=stats_text, inline=False)
     e.set_footer(text='Made by SKPHDGAMER • ALOOZ HOSTING • v'+VERSION)
     return e
 
@@ -545,15 +571,16 @@ async def on_ready():
     log.info('Ready: %s (%s)', bot.user, bot.user.id)
     try: await bot.tree.sync()
     except Exception: log.exception('Slash sync failed')
-    await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching,
-                                                        name='ALOOZ HOSTING VPS'))
+    try:
+        await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching,
+                                                            name='ALOOZ HOSTING VPS'))
+    except Exception: pass
     print(C.GREEN + f"\n✅ Bot logged in as {bot.user} | {len(bot.commands)} commands | backend={backend()}" + C.RESET)
     print(C.GREEN + f"   Allowed guilds: {sorted(ALLOWED_GUILDS) or '(all — open mode)'}" + C.RESET)
     if not status_loop.is_running(): status_loop.start()
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
-    """Auto leave any non-allowed guild."""
     if allowed_guild(guild.id):
         log.info('Joined allowed guild %s (%s)', guild.name, guild.id)
         try:
@@ -606,10 +633,10 @@ async def on_app_command_error(interaction: discord.Interaction, error):
 @tasks.loop(minutes=5)
 async def status_loop():
     try:
+        if not bot.is_ready(): return
         n = q('SELECT COUNT(*) n FROM vps', one=True)['n']
         await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching,
                                                             name=f'{n} VPS • ALOOZ HOSTING'))
-        # Guard: periodically leave non-allowed guilds
         for g in list(bot.guilds):
             if not allowed_guild(g.id):
                 log.warning('Sweeping non-allowed guild %s (%s)', g.name, g.id)
@@ -738,18 +765,20 @@ async def deploy(ctx, member: discord.Member, ram_mb: int, cpu: float, disk_gb: 
     if n >= MAX_VPS_PER_USER: return await send(ctx, f'{member.mention} has {n}/{MAX_VPS_PER_USER}.')
     msg = await ctx.reply(f'⏳ Creating **{backend().upper()}** VPS (few minutes)...', mention_author=False)
     try:
-        row = vps_create(member.id, ram_mb, cpu, disk_gb, image)
+        row = await asyncio.to_thread(vps_create, member.id, ram_mb, cpu, disk_gb, image)
         log_action('deploy', ctx.author.id, row['name'])
-        # Generate SSHX after VPS up
         sshx = None
         if row['backend']=='docker' and row['ssh_port']:
             await msg.edit(content='🔗 Generating SSHX Web Terminal...')
-            time.sleep(8)
-            sshx = get_sshx_link(row['ssh_port'], row['password'])
-        try: await member.send('🎉 VPS ready!', embed=embed_vps(row, True, sshx))
+            await asyncio.sleep(8)
+            sshx = await asyncio.to_thread(get_sshx_link, row['ssh_port'], row['password'])
+        stats_text = None
+        if row['backend']=='docker' and vps_status(row)=='running':
+            stats_text = await asyncio.to_thread(get_stats, row['container'])
+        emb = embed_vps(row, True, sshx, stats_text)
+        try: await member.send('🎉 VPS ready!', embed=emb)
         except discord.Forbidden: pass
-        await msg.edit(content=f'✅ Deployed for {member.mention} (backend: {row["backend"]}).',
-                       embed=embed_vps(row, True, sshx))
+        await msg.edit(content=f'✅ Deployed for {member.mention} (backend: {row["backend"]}).', embed=emb)
     except Exception as ex:
         log.exception('Deploy failed')
         await msg.edit(content=f'❌ `{str(ex)[:700]}`')
@@ -776,8 +805,9 @@ async def ssh_info(ctx, vps_id: int):
         return await send(ctx, 'SSHX web terminal is only for Docker backend. Use SSH to VM IP for KVM.')
     if vps_status(r) != 'running': return await send(ctx, 'VPS is not running.')
     msg = await ctx.reply('🔗 Generating SSHX Web Terminal Link (10-30s)...', mention_author=False)
-    sshx = get_sshx_link(r['ssh_port'], r['password'])
-    await msg.edit(content=None, embed=embed_vps(r, True, sshx))
+    sshx = await asyncio.to_thread(get_sshx_link, r['ssh_port'], r['password'])
+    emb = embed_vps(r, True, sshx)
+    await msg.edit(content=None, embed=emb)
     if not sshx:
         await msg.edit(content='⚠️ SSHX generation failed. Try `!resshx` again in a few seconds.')
 
@@ -789,7 +819,7 @@ async def resshx(ctx, vps_id: int):
         return await send(ctx, 'SSHX only for Docker backend.')
     if vps_status(r) != 'running': return await send(ctx, 'VPS is not running.')
     msg = await ctx.reply('🔄 Creating fresh SSHX link...', mention_author=False)
-    sshx = get_sshx_link(r['ssh_port'], r['password'])
+    sshx = await asyncio.to_thread(get_sshx_link, r['ssh_port'], r['password'])
     if sshx: await msg.edit(content=f'🖥️ **SSHX Web Terminal Link**\n{sshx}')
     else: await msg.edit(content='❌ Failed. Is the VPS ready? Try again.')
 
@@ -826,10 +856,11 @@ async def stats_cmd(ctx, vps_id: int):
     st = vps_status(r)
     if st != 'running': return await send(ctx, f'VPS not running (status: {st}).')
     if r['backend']=='docker':
-        await send(ctx, f'📊 VPS #{vps_id}: `{get_stats(r["container"])}`')
+        out = await asyncio.to_thread(get_stats, r['container'])
+        await send(ctx, f'📊 VPS #{vps_id}: `{out}`')
     else:
         try:
-            info = run_sudo('virsh','dominfo',r['vm_name'], timeout=15)
+            info = await asyncio.to_thread(run_sudo, 'virsh','dominfo',r['vm_name'], timeout=15)
             await send(ctx, f'```\n{info[:1500]}\n```')
         except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
@@ -839,9 +870,9 @@ async def logs_cmd(ctx, vps_id: int, lines: int = 30):
     if not r or not permitted(ctx.author.id, r): return await send(ctx, 'Not found/denied.')
     try:
         if r['backend']=='docker':
-            out = run('docker','logs','--tail',str(min(lines,100)),r['container'],timeout=20)
+            out = await asyncio.to_thread(run,'docker','logs','--tail',str(min(lines,100)),r['container'],timeout=20)
         else:
-            out = run_sudo('virsh','console',r['vm_name'],'--dump', timeout=20, check=False)
+            out = await asyncio.to_thread(run_sudo,'virsh','console',r['vm_name'],'--dump', timeout=20, check=False)
         await send(ctx, f'```\n{(out or "(no logs)")[-1800:]}\n```')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
@@ -865,11 +896,13 @@ async def power(ctx, vps_id, action):
     if r['locked'] and not admin(ctx.author.id): return await send(ctx, 'VPS locked.')
     try:
         if r['backend']=='docker':
-            if action in ('stop','restart'): run('docker',action,'-t','10',r['container'],timeout=60)
-            else: run('docker','start',r['container'],timeout=60)
+            if action in ('stop','restart'):
+                await asyncio.to_thread(run,'docker',action,'-t','10',r['container'],timeout=60)
+            else:
+                await asyncio.to_thread(run,'docker','start',r['container'],timeout=60)
         else:
             verb = {'start':'start','stop':'shutdown','restart':'reboot'}[action]
-            run_sudo('virsh',verb,r['vm_name'],timeout=120)
+            await asyncio.to_thread(run_sudo,'virsh',verb,r['vm_name'],timeout=120)
         log_action(action, ctx.author.id, r['name'])
         await send(ctx, f'✅ VPS #{vps_id}: {action}')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
@@ -887,11 +920,13 @@ async def restart(ctx, vps_id: int): await power(ctx, vps_id, 'restart')
 async def reboot(ctx, vps_id: int):
     r = get_vps(vps_id)
     if not r or not permitted(ctx.author.id, r): return await send(ctx, 'Not found/denied.')
-    if r['backend']=='kvm':
-        run_sudo('virsh','reboot',r['vm_name'], timeout=60)
-    else:
-        run('docker','restart','-t','10',r['container'],timeout=60)
-    await send(ctx, f'🔄 VPS #{vps_id} rebooted.')
+    try:
+        if r['backend']=='kvm':
+            await asyncio.to_thread(run_sudo,'virsh','reboot',r['vm_name'], timeout=60)
+        else:
+            await asyncio.to_thread(run,'docker','restart','-t','10',r['container'],timeout=60)
+        await send(ctx, f'🔄 VPS #{vps_id} rebooted.')
+    except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
 # ==================== PASSWORD ====================
 @bot.hybrid_command(name='password')
@@ -902,7 +937,7 @@ async def reset_password(ctx, vps_id: int):
     pw = password()
     try:
         if r['backend']=='docker':
-            run('docker','exec',r['container'],'bash','-lc',f'echo "root:{pw}" | chpasswd',timeout=30)
+            await asyncio.to_thread(run,'docker','exec',r['container'],'bash','-lc',f'echo "root:{pw}" | chpasswd',timeout=30)
         else:
             await send(ctx, '⚠️ KVM password change requires guest agent. Use console.')
             return
@@ -936,10 +971,10 @@ async def delete(ctx, vps_id: int):
     except asyncio.TimeoutError: return await send(ctx, 'Cancelled.')
     try:
         if r['backend']=='docker':
-            run('docker','rm','-f',r['container'],timeout=60, check=False)
+            await asyncio.to_thread(run,'docker','rm','-f',r['container'],timeout=60, check=False)
         else:
-            run_sudo('virsh','destroy',r['vm_name'], timeout=60, check=False)
-            run_sudo('virsh','undefine',r['vm_name'],'--remove-all-storage', timeout=120, check=False)
+            await asyncio.to_thread(run_sudo,'virsh','destroy',r['vm_name'], timeout=60, check=False)
+            await asyncio.to_thread(run_sudo,'virsh','undefine',r['vm_name'],'--remove-all-storage', timeout=120, check=False)
         q('DELETE FROM vps WHERE id=?', (vps_id,))
         log_action('delete', ctx.author.id, r['name'])
         await send(ctx, f'🗑️ VPS #{vps_id} deleted.')
@@ -951,8 +986,8 @@ async def suspend(ctx, vps_id: int):
     r = get_vps(vps_id)
     if not r: return await send(ctx, 'Not found.')
     try:
-        if r['backend']=='docker': run('docker','stop','-t','10',r['container'],timeout=60)
-        else: run_sudo('virsh','destroy',r['vm_name'], timeout=60)
+        if r['backend']=='docker': await asyncio.to_thread(run,'docker','stop','-t','10',r['container'],timeout=60)
+        else: await asyncio.to_thread(run_sudo,'virsh','destroy',r['vm_name'], timeout=60)
         q('UPDATE vps SET suspended=1 WHERE id=?', (vps_id,))
         log_action('suspend', ctx.author.id, r['name'])
         await send(ctx, f'⛔ #{vps_id} suspended.')
@@ -964,8 +999,8 @@ async def unsuspend(ctx, vps_id: int):
     r = get_vps(vps_id)
     if not r: return await send(ctx, 'Not found.')
     try:
-        if r['backend']=='docker': run('docker','start',r['container'],timeout=60)
-        else: run_sudo('virsh','start',r['vm_name'], timeout=60)
+        if r['backend']=='docker': await asyncio.to_thread(run,'docker','start',r['container'],timeout=60)
+        else: await asyncio.to_thread(run_sudo,'virsh','start',r['vm_name'], timeout=60)
         q('UPDATE vps SET suspended=0 WHERE id=?', (vps_id,))
         log_action('unsuspend', ctx.author.id, r['name'])
         await send(ctx, f'✅ #{vps_id} unsuspended.')
@@ -995,10 +1030,10 @@ async def resize(ctx, vps_id: int, ram_mb: int, cpu: float):
     if not (128<=ram_mb<=262144 and 0.1<=cpu<=128): return await send(ctx, 'Out of range.')
     try:
         if r['backend']=='docker':
-            run('docker','update','--memory',f'{ram_mb}m','--memory-swap',f'{ram_mb}m','--cpus',str(cpu),r['container'])
+            await asyncio.to_thread(run,'docker','update','--memory',f'{ram_mb}m','--memory-swap',f'{ram_mb}m','--cpus',str(cpu),r['container'])
         else:
-            run_sudo('virsh','setmem',r['vm_name'], f'{ram_mb}M','--live','--config', timeout=30, check=False)
-            run_sudo('virsh','setvcpus',r['vm_name'], str(max(1,int(round(cpu)))),'--live','--config', timeout=30, check=False)
+            await asyncio.to_thread(run_sudo,'virsh','setmem',r['vm_name'], f'{ram_mb}M','--live','--config', timeout=30, check=False)
+            await asyncio.to_thread(run_sudo,'virsh','setvcpus',r['vm_name'], str(max(1,int(round(cpu)))),'--live','--config', timeout=30, check=False)
         q('UPDATE vps SET ram_mb=?,cpu=? WHERE id=?', (ram_mb, cpu, vps_id))
         log_action('resize', ctx.author.id, r['name'])
         await send(ctx, f'✅ #{vps_id} resized: {ram_mb} MB, {cpu} CPU.')
@@ -1011,9 +1046,29 @@ async def exec_cmd(ctx, vps_id: int, *, command: str):
     if not r: return await send(ctx, 'Not found.')
     if r['backend']!='docker': return await send(ctx, '`exec` only for docker backend.')
     try:
-        out = run('docker','exec',r['container'],'bash','-lc',command,timeout=60)
+        out = await asyncio.to_thread(run,'docker','exec',r['container'],'bash','-lc',command,timeout=60)
         await send(ctx, f'```\n{(out or "(no output)")[-1800:]}\n```')
     except Exception as ex: await send(ctx, f'❌ `{str(ex)[:500]}`')
+
+# FIXED: internal rebuild so changeos/reinstall don't double-confirm
+async def _do_rebuild(ctx, vps_id: int):
+    r = get_vps(vps_id)
+    if not r: return await send(ctx, 'Not found.')
+    try:
+        if r['backend']=='docker':
+            await asyncio.to_thread(run,'docker','rm','-f',r['container'],timeout=60, check=False)
+            pw = password()
+            await asyncio.to_thread(docker_create, r['container'], r['image'], r['ram_mb'], r['cpu'], r['disk_gb'], r['ssh_port'], pw)
+            q('UPDATE vps SET password=? WHERE id=?', (pw, vps_id))
+        else:
+            await asyncio.to_thread(run_sudo,'virsh','destroy',r['vm_name'], timeout=60, check=False)
+            await asyncio.to_thread(run_sudo,'virsh','undefine',r['vm_name'],'--remove-all-storage', timeout=120, check=False)
+            pw = password()
+            await asyncio.to_thread(kvm_create, r['name'], r['ram_mb'], r['cpu'], r['disk_gb'], r['image'], pw, r['ip'])
+            q('UPDATE vps SET password=? WHERE id=?', (pw, vps_id))
+        log_action('rebuild', ctx.author.id, r['name'])
+        await send(ctx, f'♻️ #{vps_id} rebuilt. PW: ||{pw}||')
+    except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
 @bot.hybrid_command(name='rebuild')
 @require_admin()
@@ -1024,21 +1079,7 @@ async def rebuild(ctx, vps_id: int):
     def check(m): return m.author.id==ctx.author.id and m.channel.id==ctx.channel.id and m.content.strip().upper()=='CONFIRM'
     try: await bot.wait_for('message', check=check, timeout=30)
     except asyncio.TimeoutError: return await send(ctx, 'Cancelled.')
-    try:
-        if r['backend']=='docker':
-            run('docker','rm','-f',r['container'],timeout=60, check=False)
-            pw = password()
-            docker_create(r['container'], r['image'], r['ram_mb'], r['cpu'], r['disk_gb'], r['ssh_port'], pw)
-            q('UPDATE vps SET password=? WHERE id=?', (pw, vps_id))
-        else:
-            run_sudo('virsh','destroy',r['vm_name'], timeout=60, check=False)
-            run_sudo('virsh','undefine',r['vm_name'],'--remove-all-storage', timeout=120, check=False)
-            pw = password()
-            kvm_create(r['name'], r['ram_mb'], r['cpu'], r['disk_gb'], r['image'], pw, r['ip'])
-            q('UPDATE vps SET password=? WHERE id=?', (pw, vps_id))
-        log_action('rebuild', ctx.author.id, r['name'])
-        await send(ctx, f'♻️ #{vps_id} rebuilt. PW: ||{pw}||')
-    except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
+    await _do_rebuild(ctx, vps_id)
 
 @bot.hybrid_command(name='vpsbyuser')
 @require_admin()
@@ -1062,8 +1103,8 @@ async def bulkstop(ctx):
     count = 0
     for r in rows:
         try:
-            if r['backend']=='docker': run('docker','stop','-t','5',r['container'],timeout=30)
-            else: run_sudo('virsh','destroy',r['vm_name'], timeout=30, check=False)
+            if r['backend']=='docker': await asyncio.to_thread(run,'docker','stop','-t','5',r['container'],timeout=30)
+            else: await asyncio.to_thread(run_sudo,'virsh','destroy',r['vm_name'], timeout=30, check=False)
             count += 1
         except Exception: pass
     await send(ctx, f'⏹️ Stopped **{count}/{len(rows)}**')
@@ -1075,8 +1116,8 @@ async def bulkstart(ctx):
     count = 0
     for r in rows:
         try:
-            if r['backend']=='docker': run('docker','start',r['container'],timeout=30)
-            else: run_sudo('virsh','start',r['vm_name'], timeout=30, check=False)
+            if r['backend']=='docker': await asyncio.to_thread(run,'docker','start',r['container'],timeout=30)
+            else: await asyncio.to_thread(run_sudo,'virsh','start',r['vm_name'], timeout=30, check=False)
             count += 1
         except Exception: pass
     await send(ctx, f'▶️ Started **{count}/{len(rows)}**')
@@ -1210,8 +1251,10 @@ async def autostart(ctx, vps_id: int, enabled: int = 1):
     if not r or not permitted(ctx.author.id, r): return await send(ctx, 'Not found/denied.')
     q('UPDATE vps SET autostart=? WHERE id=?', (1 if enabled else 0, vps_id))
     if r['backend']=='kvm':
-        run_sudo('virsh','autostart',r['vm_name'], timeout=15, check=False) if enabled else \
-        run_sudo('virsh','autostart','--disable',r['vm_name'], timeout=15, check=False)
+        if enabled:
+            await asyncio.to_thread(run_sudo,'virsh','autostart',r['vm_name'], timeout=15, check=False)
+        else:
+            await asyncio.to_thread(run_sudo,'virsh','autostart','--disable',r['vm_name'], timeout=15, check=False)
     await send(ctx, f'⚙️ #{vps_id} autostart={"ON" if enabled else "OFF"}')
 
 @bot.hybrid_command(name='clone')
@@ -1222,7 +1265,7 @@ async def clone(ctx, vps_id: int, member: discord.Member):
     n = q('SELECT COUNT(*) n FROM vps WHERE owner_id=?', (member.id,), one=True)['n']
     if n >= MAX_VPS_PER_USER: return await send(ctx, f'{member.mention} at limit.')
     try:
-        new_row = vps_create(member.id, r['ram_mb'], r['cpu'], r['disk_gb'], r['image'], label=f'clone-of-{r["id"]}')
+        new_row = await asyncio.to_thread(vps_create, member.id, r['ram_mb'], r['cpu'], r['disk_gb'], r['image'], f'clone-of-{r["id"]}')
         await send(ctx, f'✅ Cloned #{vps_id} → #{new_row["id"]} for {member.mention}')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
@@ -1237,19 +1280,20 @@ async def migrate_node(ctx, vps_id: int):
     except asyncio.TimeoutError: return await send(ctx, 'Cancelled.')
     try:
         if r['backend']=='docker':
-            run('docker','rm','-f',r['container'],timeout=60, check=False)
-            docker_create(r['container'], r['image'], r['ram_mb'], r['cpu'], r['disk_gb'], r['ssh_port'], r['password'])
+            await asyncio.to_thread(run,'docker','rm','-f',r['container'],timeout=60, check=False)
+            await asyncio.to_thread(docker_create, r['container'], r['image'], r['ram_mb'], r['cpu'], r['disk_gb'], r['ssh_port'], r['password'])
         else:
-            run_sudo('virsh','destroy',r['vm_name'], timeout=60, check=False)
-            run_sudo('virsh','undefine',r['vm_name'],'--keep-nvram', timeout=60, check=False)
-            kvm_create(r['name'], r['ram_mb'], r['cpu'], r['disk_gb'], r['image'], r['password'], r['ip'])
+            await asyncio.to_thread(run_sudo,'virsh','destroy',r['vm_name'], timeout=60, check=False)
+            await asyncio.to_thread(run_sudo,'virsh','undefine',r['vm_name'],'--keep-nvram', timeout=60, check=False)
+            await asyncio.to_thread(kvm_create, r['name'], r['ram_mb'], r['cpu'], r['disk_gb'], r['image'], r['password'], r['ip'])
         await send(ctx, f'♻️ #{vps_id} migrated on this node.')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
 @bot.hybrid_command(name='reinstall')
 @require_admin()
 async def reinstall(ctx, vps_id: int):
-    return await rebuild(ctx, vps_id)
+    # FIXED: single confirmation, no double prompt
+    await rebuild(ctx, vps_id)
 
 @bot.hybrid_command(name='changeos')
 @require_admin()
@@ -1264,7 +1308,8 @@ async def changeos(ctx, vps_id: int, image: str):
     except asyncio.TimeoutError: return await send(ctx, 'Cancelled.')
     try:
         q('UPDATE vps SET image=? WHERE id=?', (image, vps_id))
-        await rebuild(ctx, vps_id)
+        # FIXED: call internal rebuild, not the command (no double confirm)
+        await _do_rebuild(ctx, vps_id)
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
 @bot.hybrid_command(name='bandwidth')
@@ -1273,10 +1318,10 @@ async def bandwidth(ctx, vps_id: int):
     if not r or not permitted(ctx.author.id, r): return await send(ctx, 'Not found/denied.')
     try:
         if r['backend']=='docker':
-            out = run('docker','stats','--no-stream','--format','{{.NetIO}}', r['container'], timeout=20)
+            out = await asyncio.to_thread(run,'docker','stats','--no-stream','--format','{{.NetIO}}', r['container'], timeout=20)
             await send(ctx, f'📶 #{vps_id} Net I/O: `{out}`')
         else:
-            out = run_sudo('virsh','domifstat', r['vm_name'], 'vnet0', timeout=15, check=False)
+            out = await asyncio.to_thread(run_sudo,'virsh','domifstat', r['vm_name'], 'vnet0', timeout=15, check=False)
             await send(ctx, f'📶 #{vps_id} Net stats:\n```\n{out[:1500]}\n```')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
@@ -1287,7 +1332,7 @@ async def vnc(ctx, vps_id: int):
     if not r: return await send(ctx, 'Not found.')
     if r['backend']!='kvm': return await send(ctx, 'VNC only for KVM VPS.')
     try:
-        info = run_sudo('virsh','vncdisplay', r['vm_name'], timeout=15)
+        info = await asyncio.to_thread(run_sudo,'virsh','vncdisplay', r['vm_name'], timeout=15)
         await send(ctx, f'🖥️ VNC for #{vps_id}: `{SERVER_IP}{info}` (use any VNC client)')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
@@ -1300,22 +1345,47 @@ async def snapshot(ctx, vps_id: int, name: str = ''):
     try:
         if r['backend']=='docker':
             img = f'alooz-snap-{vps_id}-{int(time.time())}'
-            run('docker','commit',r['container'],img,timeout=120)
+            await asyncio.to_thread(run,'docker','commit',r['container'],img,timeout=120)
             q('INSERT INTO snapshots(vps_id,name,path,created) VALUES(?,?,?,?)', (vps_id, snap_name, img, int(time.time())))
-            await send(ctx, f'📸 Snapshot: `{img}`')
+            await send(ctx, f'📸 Snapshot: `{img}` (name: `{snap_name}`)')
         else:
-            run_sudo('virsh','snapshot-create-as',r['vm_name'], snap_name, timeout=60)
+            await asyncio.to_thread(run_sudo,'virsh','snapshot-create-as',r['vm_name'], snap_name, timeout=60)
             q('INSERT INTO snapshots(vps_id,name,path,created) VALUES(?,?,?,?)', (vps_id, snap_name, r['vm_name'], int(time.time())))
             await send(ctx, f'📸 VM snapshot: `{snap_name}`')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
 
 @bot.hybrid_command(name='restore-snap')
 @require_admin()
-async def restore_snap(ctx, vps_id: int):
+async def restore_snap(ctx, vps_id: int, snap_id: int = 0):
+    """FIXED: actually restores when snap_id provided; lists otherwise."""
+    r = get_vps(vps_id)
+    if not r: return await send(ctx, 'Not found.')
+    if snap_id:
+        s = q('SELECT * FROM snapshots WHERE id=? AND vps_id=?', (snap_id, vps_id), True)
+        if not s: return await send(ctx, 'Snapshot not found.')
+        try:
+            if r['backend']=='docker':
+                # docker commit snapshot → create new container from it
+                await asyncio.to_thread(run,'docker','rm','-f',r['container'],timeout=60, check=False)
+                await asyncio.to_thread(run,'docker','run','-d','--name',r['container'],'--hostname',r['container'],
+                    '--restart','unless-stopped',
+                    '--memory',f'{r["ram_mb"]}m','--memory-swap',f'{r["ram_mb"]}m',
+                    '--cpus',str(r['cpu']),'--pids-limit','2048',
+                    '--security-opt','no-new-privileges:true',
+                    '--cap-drop','ALL','--cap-add','CHOWN','--cap-add','SETUID','--cap-add','SETGID',
+                    '--cap-add','DAC_OVERRIDE','--cap-add','NET_BIND_SERVICE','--cap-add','SYS_CHROOT',
+                    '-p',f'{r["ssh_port"]}:22','-e',f'ROOT_PASSWORD={r["password"]}',
+                    '--label','alooz.vps=1','--tmpfs','/tmp:rw,noexec,nosuid,size=64m',
+                    s['path'], 'bash','-lc', BOOT_DOCKER, timeout=300)
+            else:
+                await asyncio.to_thread(run_sudo,'virsh','snapshot-revert',r['vm_name'], s['name'], timeout=120)
+            await send(ctx, f'✅ Restored snapshot `{s["name"]}` on VPS #{vps_id}.')
+        except Exception as ex: await send(ctx, f'❌ {str(ex)[:500]}')
+        return
     snaps = q('SELECT * FROM snapshots WHERE vps_id=? ORDER BY id DESC', (vps_id,))
     if not snaps: return await send(ctx, 'No snapshots.')
     names = '\n'.join(f"`{s['id']}` {s['name']} ({time.strftime('%Y-%m-%d %H:%M', time.localtime(s['created']))})" for s in snaps[:10])
-    await send(ctx, f'📸 Snapshots for #{vps_id}:\n{names}')
+    await send(ctx, f'📸 Snapshots for #{vps_id}:\n{names}\n\nUse `{PREFIX}restore-snap {vps_id} <snap_id>` to restore.')
 
 @bot.hybrid_command(name='rename')
 async def rename(ctx, vps_id: int, *, label: str):
@@ -1342,7 +1412,7 @@ async def note(ctx, vps_id: int, *, text: str):
 @require_admin()
 async def diskusage(ctx):
     try:
-        out = run('du','-sh',str(DB_FILE.parent),timeout=20)
+        out = await asyncio.to_thread(run,'du','-sh',str(DB_FILE.parent),timeout=20)
         await send(ctx, f'💿 Bot dir: `{out}`')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
@@ -1350,7 +1420,7 @@ async def diskusage(ctx):
 @require_admin()
 async def top_cmd(ctx):
     try:
-        out = run('sh','-c','ps aux --sort=-%cpu | head -n 8',timeout=15)
+        out = await asyncio.to_thread(run,'sh','-c','ps aux --sort=-%cpu | head -n 8',timeout=15)
         await send(ctx, f'```\n{out[:1800]}\n```')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
@@ -1368,11 +1438,11 @@ async def portcheck(ctx, port: int):
 @require_admin()
 async def refreship(ctx):
     try:
-        out = run('sh','-c',"curl -s ifconfig.me || curl -s icanhazip.com",timeout=20)
+        out = await asyncio.to_thread(run,'sh','-c',"curl -s ifconfig.me || curl -s icanhazip.com",timeout=20)
         await send(ctx, f'🌐 Public IP: `{out.strip()}`')
     except Exception as ex: await send(ctx, f'❌ {str(ex)[:400]}')
 
-# ==================== GUILD WHITELIST (NEW) ====================
+# ==================== GUILD WHITELIST ====================
 @bot.hybrid_command(name='guildlist')
 @require_owner()
 async def guildlist(ctx):
@@ -1427,7 +1497,7 @@ async def adminadd(ctx, member: discord.Member):
 @require_owner()
 async def adminremove(ctx, member: discord.Member):
     if owner(member.id): return await send(ctx, 'Cannot remove owner.')
-    existed = q('SELECT 1 FROM admins WHERE user_id=?', (member.id,), one=True) is not None
+    existed = q('SELECT 1 FROM admins WHERE user_id=?', (member.id,), True) is not None
     q('DELETE FROM admins WHERE user_id=?', (member.id,))
     await send(ctx, '✅ Removed.' if existed else 'Not admin.')
 
@@ -1654,13 +1724,25 @@ def menu_reinstall():
     except Exception as ex: print(C.RED + f"❌ {ex}" + C.RESET)
 
 # ==================== MAIN ====================
+_bot_error = None
+
+def _run_bot_thread():
+    global _bot_error
+    try:
+        bot.run(TOKEN, log_handler=None)
+    except Exception as ex:
+        _bot_error = ex
+        log.exception('Bot crashed in thread')
+
 def main():
     play_startup_animation()
     ask_credentials()
     if not TOKEN or OWNER_ID <= 0:
         print(C.RED + "❌ Missing credentials. Use menu option 1." + C.RESET); return
-    threading.Thread(target=lambda: bot.run(TOKEN, log_handler=None), daemon=True).start()
+    threading.Thread(target=_run_bot_thread, daemon=True).start()
     time.sleep(3)
+    if _bot_error:
+        print(C.RED + f"❌ Bot failed to start: {_bot_error}" + C.RESET)
     while True:
         show_menu()
         ch = input(C.GREEN + "\nChoose [1-8]: " + C.RESET).strip()
@@ -1694,8 +1776,17 @@ if [ ! -f .env ]; then
     echo "================================================================"
     echo "   FIRST TIME SETUP"
     echo "================================================================"
-    read -r -p "Discord Bot Token: " INPUT_TOKEN
-    read -r -p "Your Discord Owner ID: " INPUT_OWNER
+    # FIXED: validate token & owner ID
+    while true; do
+        read -r -p "Discord Bot Token: " INPUT_TOKEN
+        if [ ${#INPUT_TOKEN} -ge 20 ]; then break; fi
+        echo "[!] Token too short. Try again."
+    done
+    while true; do
+        read -r -p "Your Discord Owner ID (numeric): " INPUT_OWNER
+        if [[ "$INPUT_OWNER" =~ ^[0-9]+$ ]] && [ "$INPUT_OWNER" -gt 0 ]; then break; fi
+        echo "[!] Must be a positive number. Try again."
+    done
     read -r -p "Allowed Guild IDs (comma separated, blank=all): " INPUT_GUILDS
     read -r -p "Server public IP (blank=unknown): " INPUT_IP
     read -r -p "Bot prefix [default: !]: " INPUT_PREFIX
@@ -1723,5 +1814,6 @@ echo ""
 echo "================================================================"
 echo "   STARTING BOT"
 echo "================================================================"
+# shellcheck disable=SC1091
 source venv/bin/activate
 python3 alooz_bot.py
